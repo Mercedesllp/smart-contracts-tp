@@ -139,6 +139,104 @@ INFO:Slither:src/Sorteo.sol analyzed (4 contracts with 102 detectors), 4 result(
 
 == ¿Tiene un análogo en Cardano?
 
-*Aleatoriedad.* Sí tiene análogo, y en cierto modo es peor. En Cardano un validator de Aiken ni siquiera tiene de dónde sacar azar: solo ve la transacción que lo gasta (inputs, outputs, firmantes, redeemer y el rango de validez), y no hay hash de bloque ni timestamp exacto. El problema es que todo eso lo elige quien arma la transacción, así que si el validator saca un "azar" de ahí, el atacante simplemente arma la transacción con los valores que lo hacen ganar. Y como puede simularla antes de mandarla, sabe el resultado de antemano y solo envía la que le sirve. La solución es la misma que en Ethereum: un oráculo que firme el número, o commit-reveal.
+*Aleatoriedad.* Sí tiene análogo, y en cierto modo es peor. En Cardano un validator de Aiken ni siquiera tiene de dónde sacar azar: solo ve la transacción que lo gasta (inputs, outputs, firmantes, redeemer y el rango de validez), y no hay hash de bloque ni timestamp exacto. El problema es que todo eso lo elige quien arma la transacción, así que si el validator saca un \"azar\" de ahí, el atacante simplemente arma la transacción con los valores que lo hacen ganar. Y como puede simularla antes de mandarla, sabe el resultado de antemano y solo envía la que le sirve. La solución es la misma que en Ethereum: un oráculo que firme el número, o commit-reveal.
 
 *Manipulación de precio.* También tiene análogo, pero con otra forma. Un validator puede leer el UTxO de un pool de un DEX como `reference input` y confiar en ese precio, igual que en Ethereum. La diferencia es que acá no se puede mover el pool, leer el precio y deshacerlo todo dentro de una sola transacción, porque una transacción solo puede leer UTxOs que ya existían antes de ella. Para manipular el precio hacen falta varias transacciones (mover, usar el precio inflado, deshacer), que es más trabajoso y más riesgoso, aunque no imposible. Y aparece un problema propio de Cardano: si el validator no verifica que ese UTxO es el verdadero (por ejemplo, con un NFT que solo el protocolo puede emitir), el atacante no necesita mover el mercado, directamente crea un UTxO falso con el precio que quiera (C1).
+
+= Parte 2 — Other redeemer
+
+== Qué es
+
+En Cardano, cuando se gasta un UTxO de un contrato, quien arma la transacción elige qué operación quiere hacer: eso es el redeemer. Es como un menú de opciones. Un fondo, por ejemplo, puede tener `Depositar`, `Retirar` y `Donar`, y cada una tiene sus propias reglas, unas más estrictas y otras más flojas. El problema aparece cuando un script da por hecho que el otro se está usando con la opción estricta (o sea que se emitan o se quemen exactamente las cuotas que corresponden), sin comprobarlo. El atacante elige la opción floja y se saltea los controles.
+
+== Por qué existe en EUTXO 
+
+En EUTXO los contratos no se llaman entre sí: en una misma transacción cada script corre por su cuenta y lo único que ve es la transacción. Entonces, para coordinar dos scripts, lo normal es que uno se limite a chequear que el otro "esté presente" (por ejemplo, que se esté gastando el UTxO que tiene cierto NFT) y le deje a ese otro el resto de los controles. El problema es que el redeemer de cada input lo elige quien arma la transacción, no el script que delega. Si no mira en `tx.redeemers` con cuál se está usando el otro, está confiando en algo que controla el atacante.
+
+== Un ejemplo mínimo que la exhibe.
+
+Hicimos un fondo común que emite cuotas de ejemplo.
+
+`fondo.ak` modela un fondo común de inversión: se deposita ADA y se reciben *cuotas* (un token nativo) que representan la parte de cada uno; después se queman cuotas y se retira la parte proporcional.
+
+- `fondo_comun` (spend) guarda en su datum `Fondo { total_cuotas }` las cuotas en circulación, un estado que cambia en cada transacción. Tiene tres redeemers: `Depositar { monto }` y `Retirar { cuotas }` (caminos fuertes: controlan que se emitan o quemen exactamente las cuotas que corresponden) y `Donar` (camino débil: cualquiera suma ADA al fondo; no mira el mint, porque \"donar no emite cuotas\").
+- `emision_cuotas_vulnerable` (mint) es la política de las cuotas. No cuenta nada por su cuenta: exige que se gaste el NFT del fondo y asume que el fondo corre con `Depositar` o `Retirar`.
+
+Cada opción, por separado, está bien: `Donar` no necesita mirar el mint. El bug está en la suposición entre los dos scripts: la política de emisión da por hecho que el fondo ya controló la emisión, y el fondo, al ser una donación, no la controla. Cada uno confía en que el otro hace el control y al final no lo hace nadie.
+
+== El test que la demuestra
+
+El test arma la transacción del atacante y afirma que los scripts la aprueban. *El test pasa, y ese pase es el bug.*
+
+- *Tx 1:* El atacante gasta el fondo con `Donar` (1 ADA) y en la misma transacción emite un billón de cuotas. `poc_tx1_el_fondo_aprueba_la_donacion` y `poc_tx1_la_politica_vulnerable_aprueba_la_emision` muestran que los dos scripts la aprueban. El datum no cambia: el fondo no se entera de esas cuotas.
+- *Tx 2:* Por el camino fuerte (`Retirar`), quema mil millones de cuotas, que es lo que el fondo cree que hay en circulación, y se lleva todo: `poc_tx2_vacia_el_fondo`. Puso 1 ADA y se llevó los 1.000 ADA de los demás.
+- *El fuerte lo prohíbe:* `fondo_depositar_con_emision_inflada_falla` muestra que intentar lo mismo con `Depositar` es rechazado.
+
+
+Salida de `aiken check`:
+
+```
+    ┍━ fondo ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    │ PASS [mem: 154.06 K, cpu:  46.73 M] fondo_depositar_legitimo_pasa
+    │ PASS [mem: 155.79 K, cpu:  47.38 M] fondo_retirar_legitimo_pasa
+    │ PASS [mem: 129.21 K, cpu:  39.63 M] fondo_donar_legitimo_pasa
+    │ PASS [mem: 154.76 K, cpu:  46.92 M] fondo_depositar_con_emision_inflada_falla
+    │ PASS [mem:  92.58 K, cpu:  25.40 M] vuln_mint_deposito_legitimo_pasa
+    │ PASS [mem: 132.47 K, cpu:  40.39 M] poc_tx1_el_fondo_aprueba_la_donacion
+    │ PASS [mem:  92.58 K, cpu:  25.40 M] poc_tx1_la_politica_vulnerable_aprueba_la_emision
+    │ PASS [mem: 168.35 K, cpu:  51.16 M] poc_tx2_vacia_el_fondo
+    │ PASS [mem: 118.30 K, cpu:  35.41 M] fix_tx1_la_politica_rechaza_emitir_con_donar
+    │ PASS [mem: 118.15 K, cpu:  35.31 M] fix_mint_deposito_legitimo_pasa
+    │ PASS [mem: 119.96 K, cpu:  35.86 M] fix_quema_retiro_legitimo_pasa
+    │ PASS [mem: 117.90 K, cpu:  34.11 M] fix_sin_redeemer_del_fondo_falla
+    │ PASS [mem:  77.33 K, cpu:  20.80 M] fix_sin_el_fondo_falla
+    │ PASS [after   1 test] prop_vuln_solo_depositar_o_retirar_habilitan_el_mint
+    │ ★ counterexample
+    │ │ Donar
+    │ PASS [after 100 tests] prop_fix_solo_depositar_o_retirar_habilitan_el_mint
+    ┕━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ with --seed=1348239885 → 15 tests | 15 passed | 0 failed
+```
+
+== El fix
+
+`emision_cuotas` busca el input que tiene el NFT del fondo, mira en `tx.redeemers` con qué opción se está gastando y exige de forma explícita que sea `Depositar` o `Retirar`. En vez de asumir, enumera lo que acepta y todo lo demás se rechaza.
+
+Apuntado al fix, el PoC da vuelta: `fix_tx1_la_politica_rechaza_emitir_con_donar`. Los usos legítimos siguen andando (`fix_mint_deposito_legitimo_pasa`, `fix_quema_retiro_legitimo_pasa`). Este último importa: la política también corre al quemar, así que un fix que solo aceptara `Depositar` rompería los retiros.
+
+*Qué cuesta el fix:* ya no se puede donar y emitir o quemar cuotas en la misma transacción (por ejemplo, un depósito con propina): hay que hacer dos. Además, los dos scripts quedan atados, porque comparten el tipo `RedeemerFondo`: si le agregás una opción nueva al fondo, tenés que decidir también si la política la acepta o no. Y sale más caro, porque ahora la política tiene que recorrer `tx.redeemers` y convertir el `Data` a `RedeemerFondo`.
+
+*Costo en ExUnits* (misma transacción, salida de `aiken check`):
+
+#align(center)[
+  #table(
+    columns: (1fr, 3.2cm, 3.2cm),
+    align: (left, center, center),
+    stroke: 0.5pt + luma(150),
+    inset: 6pt,
+    table.header([*Test*], [*mem*], [*cpu*]),
+    [`vuln_mint_deposito_legitimo_pasa`], [`92.58 K`], [`25.40 M`],
+    [`fix_mint_deposito_legitimo_pasa`], [`118.15 K`], [`35.31 M`],
+  )
+]
+
+== ¿Alguna herramienta lo detecta?
+
+Para esto usamos un property test, como pide la consigna: un generador prueba todas las opciones de `RedeemerFondo` (`Depositar` y `Retirar` con montos al azar, y `Donar`), arma la transacción del ataque con cada una y verifica que la política apruebe solo si la opción controla el mint.
+
+- `prop_vuln_solo_depositar_o_retirar_habilitan_el_mint`, contra la versión vulnerable: *la propiedad falla* y `aiken check` muestra el contraejemplo `Donar`. Está marcado como `fail`, así que el test "pasa" cuando encuentra el contraejemplo, y de esa forma la carpeta pasa `aiken check`.
+- `prop_fix_solo_depositar_o_retirar_habilitan_el_mint`, contra el fix: pasa en los 100 casos.
+
+```
+    │ PASS [after   1 test] prop_vuln_solo_depositar_o_retirar_habilitan_el_mint
+    │ ★ counterexample
+    │ │ Donar
+    │ PASS [after 100 tests] prop_fix_solo_depositar_o_retirar_habilitan_el_mint
+```
+
+La herramienta sí la detecta, pero solo porque nosotros escribimos la propiedad correcta. El property test no te dice qué tenés que preguntar: la suposición "el fondo corre con `Depositar` o `Retirar`" es una intención del diseño que no está escrita en ningún lado del código, y para formularla hay que conocer la vulnerabilidad de antemano.
+
+== ¿Tiene un análogo en Ethereum?
+
+*No en su forma directa.* En la EVM un contrato que delega un control en otro lo llama, y al llamarlo elige qué función ejecuta: el \"redeemer\" lo fija el que delega, no un tercero. No existe \"el otro contrato se ejecutó, pero no sé con qué función\", porque la ejecución es secuencial y la llamada es explícita.
+
+*Sí en una forma equivalente: confiar en quién llama y no en por qué.* El análogo es el control de acceso por identidad, `require(msg.sender == vault)`, cuando el contrato confiado tiene un camino débil que un atacante puede disparar. 
