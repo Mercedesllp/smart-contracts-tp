@@ -1,41 +1,27 @@
-//// fondo.ak — C2 · Other redeemer.
-////
-//// MATERIAL DEL TRABAJO FINAL. La version vulnerable es DELIBERADAMENTE insegura.
-////
-//// Un fondo comun de inversion: la gente deposita ADA y recibe CUOTAS (un token
-//// nativo) que representan su parte del fondo. Despues quema cuotas y retira la
-//// parte proporcional. Dos scripts:
-////
-////   - `fondo` (spend): el UTXO del fondo, identificado por un NFT. Su datum
-////     guarda cuantas cuotas hay en circulacion: el estado cambia en cada tx.
-////     Tiene TRES redeemers:
-////       * `Depositar { monto }`  (fuerte): entra ADA, se emiten las cuotas
-////                                 proporcionales, y ni una mas.
-////       * `Retirar { cuotas }`   (fuerte): se queman cuotas, sale la parte
-////                                 proporcional de ADA.
-////       * `Donar`                (debil): cualquiera suma ADA al fondo (por
-////                                 ejemplo, las recompensas de staking). Sube el
-////                                 valor de cada cuota. No mira el mint: "donar
-////                                 no tiene nada que ver con las cuotas".
-////
-////   - `emision_cuotas` (mint): la politica de las cuotas. No cuenta nada por su
-////     cuenta: exige que el NFT del fondo se gaste en la misma tx, y DELEGA en
-////     `fondo` el chequeo de cuantas cuotas se emiten... ASUMIENDO que va a correr
-////     con `Depositar` o `Retirar`.
-////
-//// El bug: nadie obliga a eso. El atacante gasta el fondo con `Donar` (1 ADA) y
-//// en la misma tx emite un billon de cuotas. El camino debil lo deja pasar; el
-//// fuerte (`Depositar`) lo prohibe. En una segunda tx, por el camino fuerte
-//// (`Retirar`), quema esas cuotas y se lleva todo el fondo.
-////
-//// Igual que el caso de MLabs, la logica de un script descansa en un redeemer de
-//// OTRO script sin exigirlo. A diferencia de ese caso, el que asume es una
-//// minting policy, y lo que se saltea es el control de emision de un token.
-////
-//// El fix (`emision_cuotas`): mirar en `tx.redeemers` con que redeemer se gasta
-//// el fondo y exigir explicitamente `Depositar` o `Retirar`. Es la misma idea que
-//// el `else(_) { fail }` de la Clase 4: enumerar lo que se acepta, en vez de
-//// asumir que solo va a llegar lo esperado.
+//  fondo.ak — C2 · Other redeemer.
+// 
+// Descripción 
+// Un fondo comun de inversion: la gente deposita ADA y recibe CUOTAS (un token
+// nativo) que representan su parte del fondo. Despues quema cuotas y retira la
+// parte proporcional.
+
+// Script del Fondo:
+//   - `fondo` (spend): el UTXO del fondo, identificado por un NFT. Su datum guarda cuantas cuotas hay en circulacion: el estado cambia en cada tx.
+// Tiene TRES redeemers:
+//   * `Depositar { monto }`  : entra ADA, se emiten las cuotas proporcionales, y ni una mas.
+//   * `Retirar { cuotas }`   : se queman cuotas, sale la parte proporcional de ADA.
+//   * `Donar`                : cualquiera suma ADA al fondo (por ejemplo, las recompensas de staking). Sube el valor de cada cuota. No mira el mint: "donar no tiene nada que ver con las cuotas".
+
+
+// Script de Cuotas:
+//   - `emision_cuotas` (mint): la politica de las cuotas. No cuenta nada por su cuenta: exige que el NFT del fondo se gaste en la misma tx, y DELEGA en
+//     `fondo` el chequeo de cuantas cuotas se emiten asumiendo que va a correr con `Depositar` o `Retirar`.
+
+// Vulnerabilidad 
+// El atacante gasta el fondo con `Donar` (1 ADA) y
+// en la misma tx emite un billon de cuotas. El camino debil lo deja pasar; el
+// fuerte (`Depositar`) lo prohibe. En una segunda tx, por el camino fuerte
+// (`Retirar`), quema esas cuotas y se lleva todo el fondo.
 
 use aiken/collection/list
 use aiken/collection/pairs
@@ -47,9 +33,8 @@ use cardano/transaction.{
   placeholder, resolve_input,
 }
 
-// ---------------------------------------------------------------------------
+
 // Tipos
-// ---------------------------------------------------------------------------
 
 pub type Fondo {
   /// cuotas en circulacion
@@ -67,12 +52,9 @@ pub type RedeemerFondo {
 
 // El redeemer de la politica es `Void`: no elige nada, delega en el fondo.
 
-/// Nombre del token de las cuotas.
 const nombre_cuota: ByteArray = "CUOTA"
 
-// ---------------------------------------------------------------------------
 // Logica auxiliar comun
-// ---------------------------------------------------------------------------
 
 fn datum_fondo(output: Output) -> Fondo {
   expect InlineDatum(d) = output.datum
@@ -82,8 +64,10 @@ fn datum_fondo(output: Output) -> Fondo {
 
 // El output que vuelve al fondo: exactamente uno, en la misma direccion.
 fn salida_del_fondo(entrada: Output, tx: Transaction) -> Output {
-  expect [salida] =
-    list.filter(tx.outputs, fn(o: Output) { o.address == entrada.address })
+  expect [salida] = list.filter(
+    tx.outputs,
+    fn(o: Output) { o.address == entrada.address },
+  )
   salida
 }
 
@@ -92,12 +76,10 @@ fn cuotas_minteadas(tx: Transaction, politica_cuotas: PolicyId) -> Int {
   assets.quantity_of(tx.mint, politica_cuotas, nombre_cuota)
 }
 
-// ---------------------------------------------------------------------------
-// fondo — los tres redeemers
-// ---------------------------------------------------------------------------
 
-// Depositar (FUERTE): entra `monto`, se emiten monto * total / valor cuotas,
-// el datum las suma, y el mint es EXACTAMENTE ese numero.
+// fondo — los tres redeemers
+
+// Depositar: entra `monto`, se emiten monto * total / valor cuotas, el datum las suma, y el mint es EXACTAMENTE ese numero.
 fn puede_depositar(
   fondo: Fondo,
   monto: Int,
@@ -117,8 +99,7 @@ fn puede_depositar(
   }
 }
 
-// Retirar (FUERTE): se queman `cuotas`, sale cuotas * valor / total lovelace,
-// el datum las resta. Las cuotas son al portador: quien las tiene, retira.
+// Retirar: se queman `cuotas`, sale cuotas * valor / total lovelace, el datum las resta. Las cuotas son al portador: quien las tiene, retira.
 fn puede_retirar(
   fondo: Fondo,
   cuotas: Int,
@@ -139,9 +120,7 @@ fn puede_retirar(
   }
 }
 
-// Donar (DEBIL): el fondo vuelve con mas ADA y las mismas cuotas en circulacion.
-// Por si solo esta bien: no mira el mint porque "donar no emite cuotas". El
-// problema es que la politica de las cuotas no sabe que este camino existe.
+// Donar: el fondo vuelve con mas ADA y las mismas cuotas en circulacion. Por si solo esta bien: no mira el mint porque "donar no emite cuotas". El problema es que la politica de las cuotas no sabe que este camino existe.
 fn puede_donar(fondo: Fondo, own_ref: OutputReference, tx: Transaction) -> Bool {
   let entrada = resolve_input(tx.inputs, own_ref)
   let salida = salida_del_fondo(entrada, tx)
@@ -160,8 +139,10 @@ validator fondo_comun(politica_cuotas: PolicyId) {
   ) {
     expect Some(f) = datum
     when redeemer is {
-      Depositar { monto } -> puede_depositar(f, monto, utxo, self, politica_cuotas)
-      Retirar { cuotas } -> puede_retirar(f, cuotas, utxo, self, politica_cuotas)
+      Depositar { monto } ->
+        puede_depositar(f, monto, utxo, self, politica_cuotas)
+      Retirar { cuotas } ->
+        puede_retirar(f, cuotas, utxo, self, politica_cuotas)
       Donar -> puede_donar(f, utxo, self)
     }
   }
@@ -171,9 +152,7 @@ validator fondo_comun(politica_cuotas: PolicyId) {
   }
 }
 
-// ---------------------------------------------------------------------------
 // emision_cuotas — VERSION VULNERABLE
-// ---------------------------------------------------------------------------
 
 fn tiene_nft(i: Input, politica_nft: PolicyId, nombre_nft: ByteArray) -> Bool {
   assets.quantity_of(i.output.value, politica_nft, nombre_nft) == 1
@@ -189,7 +168,10 @@ fn puede_mintear_vulnerable(
   list.any(tx.inputs, fn(i: Input) { tiene_nft(i, politica_nft, nombre_nft) })
 }
 
-validator emision_cuotas_vulnerable(politica_nft: PolicyId, nombre_nft: ByteArray) {
+validator emision_cuotas_vulnerable(
+  politica_nft: PolicyId,
+  nombre_nft: ByteArray,
+) {
   mint(_redeemer: Void, _policy_id: PolicyId, self: Transaction) {
     puede_mintear_vulnerable(self, politica_nft, nombre_nft)
   }
@@ -199,28 +181,9 @@ validator emision_cuotas_vulnerable(politica_nft: PolicyId, nombre_nft: ByteArra
   }
 }
 
-// ---------------------------------------------------------------------------
 // emision_cuotas — VERSION ARREGLADA
-// ---------------------------------------------------------------------------
-//
-// FIX: buscar el input con el NFT del fondo, buscar en `tx.redeemers` con que
-// redeemer se gasta, y exigir explicitamente uno de los que controlan el mint.
-//
-// Impacto del fix:
-//   - Prohibe un caso de uso legitimo: ya no se puede donar y emitir/quemar
-//     cuotas en la misma tx (por ejemplo, un deposito que ademas deja una
-//     propina al fondo). Hay que hacer dos tx.
-//   - Cada redeemer nuevo que se le agregue al fondo queda afuera de la emision
-//     hasta que se lo habilite aca a mano. Es lo que se quiere, pero hay que
-//     acordarse.
-//   - Acopla los dos scripts: la politica depende de la codificacion de
-//     `RedeemerFondo` (el indice de cada constructor). Si se reordena el tipo,
-//     se rompe.
-//   - Es mas caro: recorre `tx.redeemers` y castea Data a `RedeemerFondo`. Las
-//     ExUnits de `vuln_mint_deposito_legitimo_pasa` contra
-//     `fix_mint_deposito_legitimo_pasa` en `aiken check` miden la diferencia.
+// FIX: buscar el input con el NFT del fondo, buscar en `tx.redeemers` con que redeemer se gasta, y exigir explicitamente uno de los que controlan el mint. Los redeemers del fondo que controlan cuantas cuotas se emiten o queman.
 
-// Los redeemers del fondo que controlan cuantas cuotas se emiten o queman.
 fn controla_el_mint(r: RedeemerFondo) -> Bool {
   when r is {
     Depositar { .. } -> True
@@ -235,7 +198,10 @@ fn puede_mintear(
   nombre_nft: ByteArray,
 ) -> Bool {
   when
-    list.find(tx.inputs, fn(i: Input) { tiene_nft(i, politica_nft, nombre_nft) })
+    list.find(
+      tx.inputs,
+      fn(i: Input) { tiene_nft(i, politica_nft, nombre_nft) },
+    )
   is {
     None -> False
     Some(fondo_in) ->
@@ -259,9 +225,8 @@ validator emision_cuotas(politica_nft: PolicyId, nombre_nft: ByteArray) {
   }
 }
 
-// ---------------------------------------------------------------------------
+
 // Helpers de test
-// ---------------------------------------------------------------------------
 
 const politica_nft_test: ByteArray = #"6e6674"
 
@@ -292,7 +257,7 @@ fn ref_fondo() -> OutputReference {
 
 // El UTXO del fondo: el ADA, el NFT y el datum con las cuotas en circulacion.
 fn fondo_utxo(valor: Int, total_cuotas: Int) -> Output {
-  let d: Data = Fondo { total_cuotas: total_cuotas }
+  let d: Data = Fondo { total_cuotas }
   Output {
     address: from_script(script_fondo),
     value: assets.from_lovelace(valor)
@@ -390,9 +355,8 @@ fn tx_vaciado() -> Transaction {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Tests — lo que anda (parece correcto)
-// ---------------------------------------------------------------------------
+
+// Tests que pasan con la vulnerabilidad.
 
 test fondo_depositar_legitimo_pasa() {
   puede_depositar(
@@ -416,30 +380,27 @@ test fondo_retirar_legitimo_pasa() {
 
 // Donar sin emitir nada: el uso para el que se penso el camino debil.
 test fondo_donar_legitimo_pasa() {
-  let tx =
-    tx_con(
-      Donar,
-      valor_inicial,
-      cuotas_iniciales,
-      valor_inicial + donacion,
-      cuotas_iniciales,
-      0,
-    )
+  let tx = tx_con(
+    Donar,
+    valor_inicial,
+    cuotas_iniciales,
+    valor_inicial + donacion,
+    cuotas_iniciales,
+    0,
+  )
   puede_donar(fondo_inicial(), ref_fondo(), tx)
 }
 
-// El camino fuerte PROHIBE emitir de mas: aportar 1 ADA con Depositar y emitir
-// un billon de cuotas, rechazado.
+// El camino fuerte prohibe emitir de mas: aportar 1 ADA con Depositar y emitir un billon de cuotas, rechazado.
 test fondo_depositar_con_emision_inflada_falla() {
-  let tx =
-    tx_con(
-      Depositar { monto: donacion },
-      valor_inicial,
-      cuotas_iniciales,
-      valor_inicial + donacion,
-      cuotas_iniciales + donacion,
-      cuotas_truchas,
-    )
+  let tx = tx_con(
+    Depositar { monto: donacion },
+    valor_inicial,
+    cuotas_iniciales,
+    valor_inicial + donacion,
+    cuotas_iniciales + donacion,
+    cuotas_truchas,
+  )
   !puede_depositar(
     fondo_inicial(),
     donacion,
@@ -453,11 +414,9 @@ test vuln_mint_deposito_legitimo_pasa() {
   puede_mintear_vulnerable(tx_deposito(), politica_nft_test, nombre_nft_test)
 }
 
-// ---------------------------------------------------------------------------
-// Tests que DESTAPAN la vulnerabilidad: OTHER REDEEMER (punto 4)
-// ---------------------------------------------------------------------------
-// En EUTXO el exploit es una transaccion. Cada test arma la tx del atacante y
-// afirma que los scripts la aprueban. El test PASA, y ese pase ES el bug.
+
+// Tests que destapan la vulnerabilidad.
+
 
 // Tx 1, vista por `fondo`: con Donar, aprueba. Solo mira que entre ADA y que el
 // datum no cambie.
@@ -489,9 +448,8 @@ test poc_tx2_vacia_el_fondo() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Tests del fix: el mismo PoC, apuntado a `emision_cuotas`, da vuelta (punto 5)
-// ---------------------------------------------------------------------------
+
+// Tests del fix
 
 test fix_tx1_la_politica_rechaza_emitir_con_donar() {
   !puede_mintear(tx_ataque(), politica_nft_test, nombre_nft_test)
@@ -501,7 +459,7 @@ test fix_mint_deposito_legitimo_pasa() {
   puede_mintear(tx_deposito(), politica_nft_test, nombre_nft_test)
 }
 
-// La politica tambien corre al QUEMAR: el retiro legitimo tiene que seguir andando.
+// La politica tambien corre al quemar: el retiro legitimo tiene que seguir andando.
 test fix_quema_retiro_legitimo_pasa() {
   puede_mintear(tx_retiro(), politica_nft_test, nombre_nft_test)
 }
@@ -518,16 +476,12 @@ test fix_sin_el_fondo_falla() {
   !puede_mintear(tx, politica_nft_test, nombre_nft_test)
 }
 
-// ---------------------------------------------------------------------------
+
 // Propiedad: recorrer todos los constructores del redeemer (punto 6)
-// ---------------------------------------------------------------------------
-// "La politica solo deja emitir si el fondo corre con un redeemer que controla
-// el mint." Se arma la tx de ataque con CUALQUIER constructor de RedeemerFondo y
-// se pide que la politica apruebe si y solo si es Depositar o Retirar.
-//
-// Contra la version vulnerable la propiedad FALLA: `aiken check` encuentra el
-// contraejemplo `Donar`. Por eso ese test va marcado `fail` (pasa si encuentra
-// el contraejemplo). Contra el fix, pasa en los 100 casos.
+
+// "La politica solo deja emitir si el fondo corre con un redeemer que controla el mint." Se arma la tx de ataque con CUALQUIER constructor de RedeemerFondo y se pide que la politica apruebe si y solo si es Depositar o Retirar. Contra la version vulnerable la propiedad FALLA: `aiken check` encuentra el contraejemplo `Donar`. Por eso ese test va marcado `fail once` (pasa si encuentra el contraejemplo). Contra el fix, pasa en los 100 casos.
+
+
 
 // Generador: cualquiera de los tres constructores, con cualquier monto.
 fn redeemer_fondo_cualquiera() -> Fuzzer<RedeemerFondo> {
@@ -550,7 +504,7 @@ fn redeemer_fondo_cualquiera() -> Fuzzer<RedeemerFondo> {
 
 test prop_vuln_solo_depositar_o_retirar_habilitan_el_mint(
   r via redeemer_fondo_cualquiera(),
-) fail {
+) fail once {
   let esperado = controla_el_mint(r)
   puede_mintear_vulnerable(tx_ataque_con(r), politica_nft_test, nombre_nft_test) == esperado
 }
